@@ -15,7 +15,46 @@ const host = window.location.hostname;
 const port = window.location.port;
 const protocol = window.location.protocol;
 const path = window.location.pathname;
-const socket = io(protocol + '//' + host + ':' + port, { path: path + 'socket.io'});
+
+function storeToken(value) {
+  try { sessionStorage.setItem('kasmWizardToken', value); } catch (err) {}
+}
+function loadToken() {
+  try { return sessionStorage.getItem('kasmWizardToken') || ''; } catch (err) { return ''; }
+}
+(function captureToken() {
+  const params = new URLSearchParams(window.location.search);
+  const urlToken = params.get('token');
+  if (urlToken) {
+    storeToken(urlToken);
+    params.delete('token');
+    const query = params.toString();
+    window.history.replaceState(null, '', path + (query ? '?' + query : '') + window.location.hash);
+  }
+})();
+
+const socket = io(protocol + '//' + host + ':' + port, {
+  path: path + 'socket.io',
+  auth: function (cb) { cb({ token: loadToken() }); }
+});
+
+socket.on('connect_error', function (err) {
+  if (err && err.message === 'unauthorized') {
+    const entered = window.prompt('Enter the install wizard setup token (shown in the container logs):');
+    if (entered) {
+      storeToken(entered.trim());
+      socket.connect();
+    } else {
+      showContainer();
+      titleChange('Setup token required');
+      $('#container').append($('<h2>', {class: 'center'}).text('A setup token is required. Find it in the container logs (docker logs <container>) and reload this page.'));
+    }
+  }
+});
+
+function wizardError(message) {
+  alert(message);
+}
 
 //// Page Functions ////
 
@@ -407,11 +446,23 @@ socket.on('renderdash', renderDash);
 socket.on('term', renderTerm);
 socket.on('done', done);
 socket.on('wizardkilled', wizardKilled);
+socket.on('wizarderror', wizardError);
+// Only once, so a reconnect during install doesn't replace the terminal
+let pageLoaded = false;
+let landingRequested = false;
+function requestLanding() {
+  if (pageLoaded && socket.connected && !landingRequested) {
+    landingRequested = true;
+    socket.emit('renderlanding');
+  }
+}
+socket.on('connect', requestLanding);
 
 // Render landing on page load
 window.onload = function() {
   showContainer();
   titleChange('Loading');
   $('#container').append($('<div>').append($('<h2>', {class: 'center'}).text('Docker still loading, please refresh for installer')))
-  socket.emit('renderlanding');
+  pageLoaded = true;
+  requestLanding();
 }

@@ -20,6 +20,8 @@ const arch = os.arch().replace('x64', 'amd64');
 const baseUrl = process.env.SUBFOLDER || '/';
 const port = process.env.KASM_PORT || '443';
 const { spawn } = require('node:child_process');
+const crypto = require('node:crypto');
+const installedMarker = '/opt/kasm/current';
 let EULA;
 let images;
 let currentVersion;
@@ -233,6 +235,32 @@ async function appendRollingToServiceImages() {
   }
 }
 
+const setupToken = crypto.randomBytes(32).toString('hex');
+console.log('==================================================================');
+console.log('Kasm Install Wizard setup token (required to use the wizard):');
+console.log('  ' + setupToken);
+console.log('Open: https://<host>:3000' + baseUrl + '?token=' + setupToken);
+console.log('==================================================================');
+
+function tokenValid(candidate) {
+  if (typeof candidate !== 'string') return false;
+  const a = Buffer.from(candidate);
+  const b = Buffer.from(setupToken);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+// lstat so a dangling symlink still counts as installed
+function kasmInstalled() {
+  try {
+    fs.lstatSync(installedMarker);
+    return true;
+  } catch (err) {
+    return false;
+  }
+}
+
+let jobRunning = false;
+
 //// Http server ////
 baserouter.use('/public', express.static(__dirname + '/public'));
 baserouter.get("/", function (req, res) {
@@ -246,9 +274,43 @@ https.listen(3000);
 
 //// socketIO comms ////
 const io = socketIO(https, {path: baseUrl + 'socket.io'});
+io.use(function (socket, next) {
+  if (tokenValid(socket.handshake.auth && socket.handshake.auth.token)) {
+    return next();
+  }
+  console.error('Rejected wizard connection with missing or invalid setup token from ' + socket.handshake.address);
+  next(new Error('unauthorized'));
+});
 io.on('connection', async function (socket) {
+  function refuse(message) {
+    console.error('Wizard request refused: ' + message);
+    socket.emit('wizarderror', message);
+  }
+
   // Run bash install with our custom flags
   async function install(data) {
+    if (kasmInstalled()) {
+      return refuse('Kasm is already installed, refusing to run the installer again.');
+    }
+    if (jobRunning) {
+      return refuse('An install or upgrade is already running.');
+    }
+    if (!Array.isArray(data) || !data[0] || typeof data[0] !== 'object' ||
+        typeof data[0].adminPass !== 'string' || data[0].adminPass.length === 0 ||
+        typeof data[0].userPass !== 'string' || data[0].userPass.length === 0) {
+      return refuse('Invalid install settings.');
+    }
+    jobRunning = true;
+    try {
+      await runInstall(data);
+    } catch (err) {
+      jobRunning = false;
+      console.error('Install failed to start:', err.message);
+      refuse('Install failed to start: ' + err.message);
+    }
+  }
+
+  async function runInstall(data) {
     // Determine install settings
     installSettings = data[0];
     let imagesI = data[1];
@@ -280,6 +342,7 @@ io.on('connection', async function (socket) {
       socket.emit('term', data);
     });
     cmd.on('exit', function(code, signal) {
+      jobRunning = false;
       if (code == 0) {
         socket.emit('done', port);
       }
@@ -288,6 +351,23 @@ io.on('connection', async function (socket) {
 
   // Run bash upgrade with our custom flags
   async function upgrade(data) {
+    if (!kasmInstalled()) {
+      return refuse('Kasm is not installed, nothing to upgrade.');
+    }
+    if (jobRunning) {
+      return refuse('An install or upgrade is already running.');
+    }
+    jobRunning = true;
+    try {
+      await runUpgrade();
+    } catch (err) {
+      jobRunning = false;
+      console.error('Upgrade failed to start:', err.message);
+      refuse('Upgrade failed to start: ' + err.message);
+    }
+  }
+
+  async function runUpgrade() {
     let upgradeFlags = ['/kasm_release/upgrade.sh', '-L', port];
 
     // Patch service image tags for rolling builds
@@ -299,6 +379,7 @@ io.on('connection', async function (socket) {
       socket.emit('term', data);
     });
     cmd.on('exit', async function(code, signal) {
+      jobRunning = false;
       if (code == 0) {
         await fsw.copyFile('/version.txt', '/opt/version.txt');
         const rollingTag = await getRollingWeeklyTag(currentVersion, arch);
@@ -334,10 +415,15 @@ io.on('connection', async function (socket) {
     }
   }
   // Disable wizard
+  // Disable wizard
   async function noWizard() {
+    if (jobRunning) {
+      return refuse('An install or upgrade is running, not stopping the wizard.');
+    }
     await fsw.writeFile('/opt/NO_WIZARD', '');
     socket.emit('wizardkilled');
-    let cmd = pty.spawn('/usr/bin/pkill', ['node']);
+    console.log('Install wizard disabled via /opt/NO_WIZARD, exiting.');
+    setTimeout(function () { process.exit(0); }, 500);
   }
   //// Incoming requests ////
   socket.on('renderlanding', renderLanding);

@@ -38,6 +38,16 @@ As configured files ingested from a current Kasm Workspaces installer are needed
 ```
 
 
+# Security
+
+The wizard can install, re-install and upgrade Kasm, so access to it is gated:
+
+* **Setup token:** on every start the wizard prints a random one-time token to its log (`docker logs <container>`). Open `https://<host>:3000/?token=<token>`, or enter the token when prompted. Socket connections without the token are rejected.
+* **No re-install:** the `install` action is refused once `/opt/kasm/current` exists.
+* **Stop Install Wizard** writes `/opt/NO_WIZARD` and exits the wizard process.
+
+Never expose port 3000 to untrusted networks; bind it to `127.0.0.1` where possible.
+
 ## Reporting Issues
 
 To report any issues for this repository, please use our central issue tracker: **[Kasm Workspaces Issue Tracker](https://github.com/kasmtech/workspaces-issues/issues)**
