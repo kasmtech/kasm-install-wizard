@@ -273,6 +273,8 @@ function kasmInstalled() {
 }
 
 let jobRunning = false;
+// Set synchronously by noWizard so no job can start while it writes the marker and exits
+let stopping = false;
 
 //// Http server ////
 baserouter.use('/public', express.static(__dirname + '/public'));
@@ -305,6 +307,9 @@ io.on('connection', async function (socket) {
   async function install(data) {
     if (kasmInstalled()) {
       return refuse('Kasm is already installed, refusing to run the installer again.');
+    }
+    if (stopping) {
+      return refuse('The install wizard is stopping.');
     }
     if (jobRunning) {
       return refuse('An install or upgrade is already running.');
@@ -384,6 +389,9 @@ io.on('connection', async function (socket) {
   async function upgrade(data) {
     if (!kasmInstalled()) {
       return refuse('Kasm is not installed, nothing to upgrade.');
+    }
+    if (stopping) {
+      return refuse('The install wizard is stopping.');
     }
     if (jobRunning) {
       return refuse('An install or upgrade is already running.');
@@ -466,9 +474,11 @@ io.on('connection', async function (socket) {
     if (jobRunning) {
       return refuse('An install or upgrade is running, not stopping the wizard.');
     }
+    stopping = true;
     try {
       await fsw.writeFile(noWizardMarker, '');
     } catch (err) {
+      stopping = false;
       return refuse('Could not write ' + noWizardMarker + ': ' + err.message);
     }
     socket.emit('wizardkilled');
