@@ -4,6 +4,11 @@ const socketIO = require('socket.io');
 const pty = require("node-pty");
 const fsw = require('fs').promises;
 const fs = require('fs');
+const noWizardMarker = '/opt/NO_WIZARD';
+if (fs.existsSync(noWizardMarker)) {
+  console.log(noWizardMarker + ' exists, install wizard disabled. Remove it and restart to re-enable.');
+  process.exit(0);
+}
 const os = require('os');
 const yaml = require('js-yaml');
 const _ = require('lodash');
@@ -22,6 +27,12 @@ const port = process.env.KASM_PORT || '443';
 const { spawn } = require('node:child_process');
 const crypto = require('node:crypto');
 const installedMarker = '/opt/kasm/current';
+// install.sh creates /opt/kasm/current before it finishes, so /opt/kasm/current alone
+// cannot tell a finished wizard install from a failed one; these markers can
+const installCompleteMarker = '/opt/kasm/.wizard_install_complete';
+// Written before install.sh runs and removed on success, so a failed or
+// interrupted wizard install does not count as installed
+const installPendingMarker = '/opt/kasm/.wizard_install_pending';
 let EULA;
 let images;
 let currentVersion;
@@ -251,6 +262,8 @@ function tokenValid(candidate) {
 
 // lstat so a dangling symlink still counts as installed
 function kasmInstalled() {
+  if (fs.existsSync(installCompleteMarker)) return true;
+  if (fs.existsSync(installPendingMarker)) return false;
   try {
     fs.lstatSync(installedMarker);
     return true;
@@ -282,9 +295,10 @@ io.use(function (socket, next) {
   next(new Error('unauthorized'));
 });
 io.on('connection', async function (socket) {
-  function refuse(message) {
+  // keepTerminal: the job ran, so the client should keep its output on screen
+  function refuse(message, keepTerminal) {
     console.error('Wizard request refused: ' + message);
-    socket.emit('wizarderror', message);
+    socket.emit('wizarderror', message, !!keepTerminal);
   }
 
   // Run bash install with our custom flags
@@ -336,15 +350,32 @@ io.on('connection', async function (socket) {
     // Copy over version
     await fsw.copyFile('/version.txt', '/opt/version.txt');
 
+    await fsw.writeFile(installPendingMarker, new Date().toISOString() + '\n');
+
     // Run install
     let cmd = pty.spawn('/bin/bash', installFlags);
     cmd.on('data', function(data) {
       socket.emit('term', data);
     });
-    cmd.on('exit', function(code, signal) {
-      jobRunning = false;
-      if (code == 0) {
-        socket.emit('done', port);
+    cmd.on('exit', async function(code, signal) {
+      try {
+        if (code == 0) {
+          try {
+            await fsw.writeFile(installCompleteMarker, new Date().toISOString() + '\n');
+          } catch (err) {
+            console.error('Could not write install completion marker:', err.message);
+          }
+          try {
+            await fsw.unlink(installPendingMarker);
+          } catch (err) {
+            console.error('Could not remove install pending marker:', err.message);
+          }
+          socket.emit('done', port);
+        } else {
+          refuse('Installer exited with code ' + code + ', check the output above. The install can be retried.', true);
+        }
+      } finally {
+        jobRunning = false;
       }
     });
   }
@@ -379,20 +410,36 @@ io.on('connection', async function (socket) {
       socket.emit('term', data);
     });
     cmd.on('exit', async function(code, signal) {
-      jobRunning = false;
-      if (code == 0) {
-        await fsw.copyFile('/version.txt', '/opt/version.txt');
-        const rollingTag = await getRollingWeeklyTag(currentVersion, arch);
-        socket.emit('done', {port, rollingTag});
+      try {
+        if (code == 0) {
+          await fsw.copyFile('/version.txt', '/opt/version.txt');
+          const rollingTag = await getRollingWeeklyTag(currentVersion, arch);
+          socket.emit('done', {port, rollingTag});
+        } else {
+          refuse('Upgrade exited with code ' + code + ', check the output above.', true);
+        }
+      } catch (err) {
+        console.error('Upgrade post-processing failed:', err.message);
+        refuse('Upgrade finished but post-processing failed: ' + err.message, true);
+      } finally {
+        jobRunning = false;
       }
     });
   }
 
   // Render landing page depending on installed status
   async function renderLanding() {
+    try {
+      await sendLanding();
+    } catch (err) {
+      console.error('Could not render landing page:', err.message);
+    }
+  }
+  async function sendLanding() {
     let containers = await docker.listContainers();
-    // This is a running system
-    if (containers.length !== 0) {
+    // Installed systems get the dashboard even when their containers are stopped
+    // A failed wizard install (pending marker) may leave containers behind; offer the installer again
+    if (kasmInstalled() || (containers.length !== 0 && !fs.existsSync(installPendingMarker))) {
       let dashinfo = {};
       // Get version information
       if (fs.existsSync('/opt/version.txt')) {
@@ -415,14 +462,17 @@ io.on('connection', async function (socket) {
     }
   }
   // Disable wizard
-  // Disable wizard
   async function noWizard() {
     if (jobRunning) {
       return refuse('An install or upgrade is running, not stopping the wizard.');
     }
-    await fsw.writeFile('/opt/NO_WIZARD', '');
+    try {
+      await fsw.writeFile(noWizardMarker, '');
+    } catch (err) {
+      return refuse('Could not write ' + noWizardMarker + ': ' + err.message);
+    }
     socket.emit('wizardkilled');
-    console.log('Install wizard disabled via /opt/NO_WIZARD, exiting.');
+    console.log('Install wizard disabled via ' + noWizardMarker + ', exiting.');
     setTimeout(function () { process.exit(0); }, 500);
   }
   //// Incoming requests ////
